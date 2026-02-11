@@ -6,7 +6,11 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 FEATURE_STORE_PATH = BASE_DIR / "data" / "processed" / "customer_features_train.parquet"
 CLV_PREDICTIONS_PATH = BASE_DIR / "data" / "processed" / "clv_predictions.parquet"
-MODEL_PATH = BASE_DIR / "models" / "churn_xgb_v1.json"
+CLUSTERS_PATH = BASE_DIR / "data" / "processed" / "customer_clusters.parquet" # NEW
+UPLIFT_PATH = BASE_DIR / "data" / "processed" / "uplift_scores.parquet"       # NEW
+
+# Use the OPTIMIZED model now
+MODEL_PATH = BASE_DIR / "models" / "churn_xgb_optimized.json" 
 FINAL_OUTPUT_PATH = BASE_DIR / "data" / "processed" / "final_customer_segmentation.csv"
 
 def generate_segmentation():
@@ -17,10 +21,14 @@ def generate_segmentation():
     
     # 2. Load Churn Model & Predict
     model = xgb.XGBClassifier()
-    model.load_model(MODEL_PATH)
+    try:
+        model.load_model(MODEL_PATH)
+        print(f"✅ Loaded optimized model from {MODEL_PATH}")
+    except:
+        print("⚠️ Optimized model not found, falling back to v1...")
+        model.load_model(BASE_DIR / "models" / "churn_xgb_v1.json")
     
     # Predict Probability of Churn (Class 1)
-    # We use the full dataset (History) to score everyone "as of today"
     X = features.drop(columns=['is_churned'])
     churn_probs = model.predict_proba(X)[:, 1]
     
@@ -28,29 +36,41 @@ def generate_segmentation():
     
     # 3. Load CLV Predictions
     clv_df = pd.read_parquet(CLV_PREDICTIONS_PATH)
-    # CLV file has 'Customer ID' as a column, features has it as Index. Let's align.
-    clv_df = clv_df.set_index('Customer ID')
+    if 'Customer ID' in clv_df.columns:
+        clv_df = clv_df.set_index('Customer ID')
     
-    # 4. Merge Risk + Value
-    # Use 'left' join: We prioritize customers we have Risk scores for.
-    # (Some customers might be missing from CLV if they had 0 variance, etc.)
-    final_df = features.join(clv_df[['predicted_clv_3m']], how='left')
+    # 4. Merge Everything (The "360 View")
+    print("Merging Risk, Value, Persona, and Uplift data...")
     
-    # Fill missing CLV with 0 (Safe assumption for low-data customers)
+    # Start with features
+    final_df = features.copy()
+    
+    # Join CLV
+    final_df = final_df.join(clv_df[['predicted_clv_3m']], how='left')
     final_df['predicted_clv_3m'] = final_df['predicted_clv_3m'].fillna(0)
     
+    # Join Clusters (Personas)
+    if CLUSTERS_PATH.exists():
+        clusters = pd.read_parquet(CLUSTERS_PATH)
+        final_df = final_df.join(clusters, how='left')
+        print("✅ Clusters merged.")
+    else:
+        print("⚠️ Cluster file not found. Skipping.")
+        final_df['Cluster'] = -1
+
+    # Join Uplift Scores (Persuadability)
+    if UPLIFT_PATH.exists():
+        uplift = pd.read_parquet(UPLIFT_PATH)
+        final_df = final_df.join(uplift, how='left')
+        print("✅ Uplift scores merged.")
+    else:
+        print("⚠️ Uplift file not found. Skipping.")
+        final_df['uplift_score'] = 0.0
+
     print(f"Merged Data Shape: {final_df.shape}")
     
-    # 5. Define Segments (The Business Logic)
-    # These thresholds would typically come from Finance/Marketing
-    
-    # Value Segments
-    # High Value = Top 20% of CLV
+    # 5. Define Segments (Business Logic)
     high_value_thresh = final_df['predicted_clv_3m'].quantile(0.8)
-    
-    # Risk Segments
-    # High Risk = > 70% Probability
-    # Low Risk = < 30% Probability
     
     def assign_segment(row):
         is_high_value = row['predicted_clv_3m'] > high_value_thresh
@@ -58,23 +78,34 @@ def generate_segmentation():
         
         if is_high_value:
             if prob > 0.7:
-                return "🚨 VIP in Danger"  # High Value + High Risk (ACTION PRIORITY #1)
+                return "🚨 VIP in Danger"  # Action Priority #1
             elif prob < 0.3:
-                return "💎 Loyal VIP"      # High Value + Low Risk (Upsell)
+                return "💎 Loyal VIP"      # Upsell
             else:
-                return "🟡 VIP Watchlist"  # High Value + Mid Risk
+                return "🟡 VIP Watchlist"  # Monitor
         else:
             if prob > 0.7:
-                return "🔻 Lost Cause"     # Low Value + High Risk (Ignore)
+                return "🔻 Lost Cause"     # Ignore
             elif prob < 0.3:
-                return "🌱 Potential Loyalist" # Low Value + Low Risk (Nurture)
+                return "🌱 Potential Loyalist" # Nurture
             else:
                 return "⚪ General"
                 
     final_df['Customer_Segment'] = final_df.apply(assign_segment, axis=1)
     
     # 6. Save Final Product
-    output_cols = ['churn_probability', 'predicted_clv_3m', 'Customer_Segment', 'Recency', 'Monetary']
+    # We include ALL intelligence columns now
+    output_cols = [
+        'churn_probability', 
+        'predicted_clv_3m', 
+        'Customer_Segment', 
+        'Recency', 
+        'Monetary',
+        'Cluster',        # NEW
+        'uplift_score'    # NEW
+    ]
+    
+    # Ensure index (Customer ID) is saved as a column
     final_df[output_cols].to_csv(FINAL_OUTPUT_PATH)
     
     print("\n--- Final Customer Segmentation Sample ---")
